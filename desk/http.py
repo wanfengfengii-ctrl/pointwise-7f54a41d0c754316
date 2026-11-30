@@ -3,6 +3,7 @@ from dataclasses import asdict
 from threading import Lock
 
 from desk.admission import admit
+from desk.flex import FlexLedger, admit_flex, flex_status
 from desk.status import RequestLedger, request_status
 from desk.withdrawal import withdraw
 from handover.history import ReportHistory, read_report
@@ -36,6 +37,12 @@ class PlayoutClient:
 
     def withdraw_known(self, programme, request_id):
         return self.call('/withdraw-known', programme=programme, request_id=request_id)
+
+    def flex_receive(self, command):
+        return self.call('/flex-receive', command=command)
+
+    def flex_lookup(self, programme, request_id):
+        return self.call('/flex-lookup', programme=programme, request_id=request_id)
 
     def evidence(self, programme):
         return self.call('/evidence', programme=programme)
@@ -84,6 +91,8 @@ class DeskHandler(JsonHandler):
             return {'state': 'not_found'} if copy is None else {'state': 'found', 'copy': asdict(copy)}
         if path in {'/admit', '/withdraw', '/status'}:
             return self.handle_request(RequestLedger(connection), archive, path, body)
+        if path in {'/admit-flex', '/flex-status'}:
+            return self.handle_flex(RequestLedger(connection), archive, path, body)
         if path == '/seal':
             params = decode(body, 'programme', 'report_id')
             return seal(ReportHistory(connection), archive, peer.evidence, **params)
@@ -106,6 +115,20 @@ class DeskHandler(JsonHandler):
                 return withdraw(ledger, peer.withdraw_known, **params)
             return request_status(ledger, peer.lookup, **params)
 
+    def handle_flex(self, ledger, archive, path, body):
+        names = ('programme', 'request_id')
+        if path == '/admit-flex':
+            names += ('prompt_id', 'early_beat', 'late_beat')
+        params = decode(body, *names)
+        with self.server.gate_guard:
+            gate = self.server.programme_gates.setdefault(params['programme'], Lock())
+        flex_ledger = FlexLedger(ledger.connection)
+        peer = self.server.peer
+        with gate:
+            if path == '/admit-flex':
+                return admit_flex(ledger, flex_ledger, archive, peer, **params)
+            return flex_status(flex_ledger, peer, **params)
+
 
 def make_desk_server(db_path, playout_url, host='127.0.0.1', port=0):
     with database(db_path) as connection, transaction(connection):
@@ -113,6 +136,7 @@ def make_desk_server(db_path, playout_url, host='127.0.0.1', port=0):
         initialize_reviews(connection)
         FrozenCopyStore(connection).initialize()
         RequestLedger(connection).initialize()
+        FlexLedger(connection).initialize()
         ReportHistory(connection).initialize()
     server = server_for(DeskHandler, host, port)
     server.db_path = db_path

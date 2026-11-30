@@ -78,8 +78,9 @@ def main():
     with TemporaryDirectory() as temp:
         directory = Path(temp)
         with running(make_playout_server(directory / 'playout.db')) as playout_url:
-            result = run_day(sample, directory, playout_url)
-    print(json.dumps(result, ensure_ascii=False, indent=2))
+            day = run_day(sample, directory, playout_url)
+    from flex_example import run_flex_demo
+    print(json.dumps({'day': day, 'flex': run_flex_demo()}, ensure_ascii=False, indent=2))
 
 
 if __name__ == '__main__':

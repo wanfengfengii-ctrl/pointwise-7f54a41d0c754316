@@ -8,6 +8,7 @@ from urllib.error import URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
 from playout.clock import initialize_clock, read_clock, tick
+from playout.flex import FlexCommand, FlexInbox
 from playout.inbox import CommandInbox, PlayCommand
 from playout.receipts import ReceiptLedger
 from programme.lineup import LineupStore
@@ -48,7 +49,7 @@ def decode(body, *names):
         if name == 'approved':
             if type(value) is not bool:
                 raise BadInput('approved must be a boolean')
-        elif name in {'beat', 'revision'}:
+        elif name in {'beat', 'revision', 'early_beat', 'late_beat'}:
             if not is_beat(value) or (name == 'revision' and value < 1):
                 raise BadInput(f'invalid {name}')
         elif not isinstance(value, str) or not value.strip():
@@ -123,7 +124,7 @@ def server_for(handler, host, port):
 class PlayoutHandler(JsonHandler):
     def dispatch(self, path, body):
         with database(self.server.db_path) as connection:
-            write = path in {'/open', '/tick', '/receive', '/withdraw-known'}
+            write = path in {'/open', '/tick', '/receive', '/withdraw-known', '/flex-receive'}
             with transaction(connection, write=write):
                 return self.handle_playout(connection, path, body)
 
@@ -135,18 +136,32 @@ class PlayoutHandler(JsonHandler):
             params = decode(body, 'programme', 'lineup')
             return open_programme(lineups, params['programme'], params['lineup'])
         if path == '/tick':
-            return tick(connection, lineups, inbox, receipts, **decode(body, 'programme', 'beat'))
+            body = dict(body)
+            preference = body.pop('preference', None)
+            if preference is not None and preference not in {'early', 'late'}:
+                raise BadInput('preference must be early or late')
+            return tick(connection, lineups, inbox, receipts,
+                        **decode(body, 'programme', 'beat'), preference=preference)
         if path == '/receive':
             source = decode(body, 'command')['command']
             command = PlayCommand(**decode(source, *PlayCommand.__dataclass_fields__))
             lineup = lineups.get(command.programme)
             current = read_clock(connection, command.programme)
             return inbox.receive(command, lineup, current)
+        if path == '/flex-receive':
+            source = decode(body, 'command')['command']
+            command = FlexCommand(**decode(source, *FlexCommand.__dataclass_fields__))
+            lineup = lineups.get(command.programme)
+            current = read_clock(connection, command.programme)
+            return FlexInbox(connection).receive(command, lineup, current)
         if path in {'/lookup', '/withdraw-known'}:
             params = decode(body, 'programme', 'request_id')
             if path == '/withdraw-known':
                 return inbox.withdraw_known(**params)
             return inbox.outcome(inbox.get(**params))
+        if path == '/flex-lookup':
+            params = decode(body, 'programme', 'request_id')
+            return FlexInbox(connection).outcome(FlexInbox(connection).get(**params))
         if path in {'/lineup', '/evidence'}:
             programme = decode(body, 'programme')['programme']
             shift = get_shift(lineups, programme)
@@ -164,6 +179,7 @@ def make_playout_server(db_path, host='127.0.0.1', port=0):
         LineupStore(connection).initialize()
         initialize_clock(connection)
         CommandInbox(connection).initialize()
+        FlexInbox(connection).initialize()
         ReceiptLedger(connection).initialize()
     server = server_for(PlayoutHandler, host, port)
     server.db_path = db_path

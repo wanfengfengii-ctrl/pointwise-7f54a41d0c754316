@@ -1,68 +1,159 @@
-"""Exercise fixed-beat requests that use the proposed double-beat sample inputs."""
+"""Demonstrate double-candidate (flex) short-prompt requests end to end.
+
+Each programme opens the sample 1..20 line-up, freezes a school notice, and
+then exercises one of the four comparison groups described in FLEX.md:
+
+* ``early``: a flex order with no ordinary blocker airs at the early beat.
+* ``late``: the same order with a ``late`` preference airs at the late beat.
+* ``both``: two flex orders fixed on the two beats (only one per programme is
+  allowed, so they run in separate programmes) show the ordinary conflict.
+* ``pair``: two ordinary orders exactly five beats apart are both accepted.
+
+The script requests both services over HTTP and prints the selected beat,
+first airing receipt and the sealed handover report.
+"""
 import json
+from contextlib import contextmanager
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Thread
 
-from tests.support import Rig, example_lineup
-
-
-def expect(actual, expected):
-    if actual != expected:
-        raise AssertionError(f"expected {expected!r}, got {actual!r}")
-
-
-def run_case(rig, programme, requests, states, airings):
-    expect(rig.desk("/open", programme=programme, lineup=example_lineup())["state"], "open")
-    copies = {}
-    for name, text in (("school", "校门改从北口进。"), ("road", "施工车辆已让行。")):
-        copy_id = f"{programme}-{name}"
-        draft = rig.desk("/revision", copy_id=copy_id, text=text)
-        expect(draft["state"], "registered")
-        revision = draft["revision"]["revision"]
-        review = rig.desk("/review", copy_id=copy_id, revision=revision, reviewer="陈老师", approved=True)
-        expect(review["state"], "reviewed")
-        released = rig.desk("/release", programme=programme, copy_id=copy_id, revision=revision, prompt_id=copy_id)
-        expect(released["state"], "released")
-        copies[name] = released["copy"]
-
-    decisions = [rig.desk("/admit", programme=programme, request_id=request_id,
-                          prompt_id=copies[name]["prompt_id"], beat=beat)
-                 for request_id, beat, name in requests]
-    expect([(item["state"], item.get("reason")) for item in decisions], states)
-    rig.walk(1, 20, programme=programme)
-    evidence = rig.playout("/evidence", programme=programme)
-    expect(evidence["state"], "finished")
-    receipts = evidence["receipts"]
-    expect([(row["request_id"], row["beat"]) for row in receipts], airings)
-    sealed = rig.desk("/seal", programme=programme, report_id=programme)
-    expect(sealed["state"], "sealed")
-    rows = sealed["report"]["airings"]
-    expect([row["receipt"] for row in rows], receipts)
-    names = {request_id: name for request_id, _, name in requests}
-    expect([row["copy"] for row in rows], [copies[names[request_id]] for request_id, _ in airings])
-    return {"decisions": decisions, "report": sealed["report"]}
+from desk.http import make_desk_server
+from playout.http import make_playout_server, request_json
 
 
-def compare_fixed_requests(rig):
-    accepted = ("accepted", None)
-    conflict = ("rejected", "window_conflict")
-    cases = (
-        ("early-fixed", [("F", 10, "school"), ("C", 13, "road")],
-         [accepted, conflict], [("F", 10)]),
-        ("late-fixed", [("F", 20, "school"), ("D", 17, "road")],
-         [accepted, conflict], [("F", 20)]),
-        ("two-fixed", [("F1", 10, "school"), ("F2", 20, "school"), ("C", 13, "road")],
-         [accepted, accepted, conflict], [("F1", 10), ("F2", 20)]),
-        ("ordinary-pair", [("C", 13, "road"), ("D", 18, "road")],
-         [accepted, accepted], [("C", 13), ("D", 18)]),
-    )
-    return {programme: run_case(rig, programme, requests, states, airings)
-            for programme, requests, states, airings in cases}
+@contextmanager
+def running(server):
+    with server:
+        thread = Thread(target=server.serve_forever, kwargs={'poll_interval': 0.01})
+        thread.start()
+        try:
+            yield f'http://127.0.0.1:{server.server_port}'
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def require(result, state):
+    if result['state'] != state:
+        raise RuntimeError(f'expected {state}: {result}')
+    return result
+
+
+def lineup():
+    return {
+        'first': 1, 'last': 20,
+        'entries': [
+            {'beat': 1, 'title': '开场'}, {'beat': 10, 'title': '街坊连线'},
+            {'beat': 20, 'title': '交班音乐'},
+        ],
+        'segments': [
+            {'start': 1, 'end': 9, 'title': '当班开场'},
+            {'start': 10, 'end': 20, 'title': '社区节目'},
+        ],
+    }
+
+
+def freeze(desk, programme, name, text):
+    copy_id = f'{programme}-{name}'
+    draft = require(desk('/revision', copy_id=copy_id, text=text), 'registered')
+    identity = {'copy_id': copy_id, 'revision': draft['revision']['revision']}
+    require(desk('/review', **identity, reviewer='陈老师', approved=True), 'reviewed')
+    frozen = require(desk('/release', **identity, programme=programme, prompt_id=copy_id), 'released')
+    return frozen['copy']
+
+
+def walk(playout_url, programme, first, last, preferences=None):
+    preferences = preferences or {}
+    ticks = []
+    for beat in range(first, last + 1):
+        body = {'programme': programme, 'beat': beat}
+        if beat in preferences:
+            body['preference'] = preferences[beat]
+        ticks.append(require(request_json(playout_url, '/tick', body), 'advanced'))
+    return ticks
+
+
+def aired_by_beat(ticks):
+    return [(tick['beat'], [receipt['request_id'] for receipt in tick['aired']])
+            for tick in ticks if tick['aired']]
+
+
+def run_group(desk, playout_url, programme, preference):
+    require(desk('/open', programme=programme, lineup=lineup()), 'open')
+    school = freeze(desk, programme, 'school', '校门改从北口进。')
+    frozen = require(desk('/admit-flex', programme=programme, request_id='F',
+                          prompt_id=school['prompt_id'], early_beat=10, late_beat=20), 'accepted')
+    ticks = walk(playout_url, programme, 1, 20, {10: preference} if preference else None)
+    status = require(desk('/flex-status', programme=programme, request_id='F'), 'aired')
+    sealed = require(desk('/seal', programme=programme, report_id=programme), 'sealed')
+    return {
+        'programme': programme, 'frozen': frozen, 'preference': preference,
+        'aired': aired_by_beat(ticks), 'selected_beat': status['selected_beat'],
+        'receipt': status['receipt'], 'report': sealed['report']['airings'],
+    }
+
+
+def run_conflict_group(desk, playout_url):
+    """One flex order and a later ordinary order that would block its last beat."""
+    programme = 'conflict'
+    require(desk('/open', programme=programme, lineup=lineup()), 'open')
+    school = freeze(desk, programme, 'school', '校门改从北口进。')
+    road = freeze(desk, programme, 'road', '施工车辆已让行。')
+    require(desk('/admit', programme=programme, request_id='C',
+                 prompt_id=road['prompt_id'], beat=13), 'accepted')
+    flexed = require(desk('/admit-flex', programme=programme, request_id='F',
+                          prompt_id=school['prompt_id'], early_beat=10, late_beat=20), 'accepted')
+    refused = desk('/admit', programme=programme, request_id='D',
+                   prompt_id=road['prompt_id'], beat=18)
+    ticks = walk(playout_url, programme, 1, 20)
+    status = require(desk('/flex-status', programme=programme, request_id='F'), 'aired')
+    sealed = require(desk('/seal', programme=programme, report_id=programme), 'sealed')
+    return {
+        'programme': programme, 'frozen': flexed, 'preference': None,
+        'blocked_ordinary': refused, 'aired': aired_by_beat(ticks),
+        'selected_beat': status['selected_beat'], 'receipt': status['receipt'],
+        'report': sealed['report']['airings'],
+    }
+
+
+def run_pair_group(desk, playout_url):
+    """Two ordinary orders exactly five beats apart both fit and air."""
+    programme = 'pair'
+    require(desk('/open', programme=programme, lineup=lineup()), 'open')
+    road = freeze(desk, programme, 'road', '施工车辆已让行。')
+    first = require(desk('/admit', programme=programme, request_id='C',
+                         prompt_id=road['prompt_id'], beat=13), 'accepted')
+    second = require(desk('/admit', programme=programme, request_id='D',
+                          prompt_id=road['prompt_id'], beat=18), 'accepted')
+    ticks = walk(playout_url, programme, 1, 20)
+    sealed = require(desk('/seal', programme=programme, report_id=programme), 'sealed')
+    return {
+        'programme': programme, 'decisions': [first['state'], second['state']],
+        'aired': aired_by_beat(ticks), 'report': sealed['report']['airings'],
+    }
+
+
+def run_flex_demo():
+    """Return the four-group flex comparison, exercising both services."""
+    with TemporaryDirectory() as temp:
+        directory = Path(temp)
+        with running(make_playout_server(directory / 'playout.db')) as playout_url:
+            with running(make_desk_server(directory / 'desk.db', playout_url)) as desk_url:
+                def desk(path, **body):
+                    return request_json(desk_url, path, body)
+
+                return {
+                    'early': run_group(desk, playout_url, 'early', 'early'),
+                    'late': run_group(desk, playout_url, 'late', 'late'),
+                    'conflict': run_conflict_group(desk, playout_url),
+                    'pair': run_pair_group(desk, playout_url),
+                }
 
 
 def main():
-    with Rig() as rig:
-        results = compare_fixed_requests(rig)
-    print(json.dumps(results, ensure_ascii=False, indent=2))
+    print(json.dumps(run_flex_demo(), ensure_ascii=False, indent=2))
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()

@@ -1,6 +1,7 @@
 from dataclasses import asdict, dataclass
 
-from playout.execution import execute_due
+from playout.execution import execute_due, execute_flex
+from playout.flex import FlexInbox
 from playout.receipts import AirReceipt
 from programme.shift import finish_shift
 
@@ -31,7 +32,7 @@ def read_clock(connection, programme):
     return None if row is None else row['beat']
 
 
-def tick(connection, lineups, inbox, receipts, programme, beat):
+def tick(connection, lineups, inbox, receipts, programme, beat, preference=None):
     lineup = lineups.get(programme)
     if lineup is None:
         return {'state': 'not_found'}
@@ -41,7 +42,11 @@ def tick(connection, lineups, inbox, receipts, programme, beat):
     next_beat = lineup.timeline.next_beat(current)
     if not lineup.timeline.contains(beat) or beat != next_beat:
         return {'state': 'rejected', 'reason': 'not_next_beat', 'current': current, 'next': next_beat}
-    aired = execute_due(inbox, receipts, programme, beat)
+    aired = list(execute_due(inbox, receipts, programme, beat))
+    flex_inbox = FlexInbox(connection)
+    flex_receipt = execute_flex(flex_inbox, receipts, programme, beat, preference or 'early')
+    if flex_receipt is not None:
+        aired.append(flex_receipt)
     connection.execute(
         'INSERT INTO clocks VALUES (?, ?) ON CONFLICT (programme) DO UPDATE SET beat = excluded.beat',
         (programme, beat),
@@ -50,5 +55,6 @@ def tick(connection, lineups, inbox, receipts, programme, beat):
     if finished:
         finish_shift(lineups, lineup, beat, receipts.last_sequence(programme))
     return TickResult(
-        programme, beat, lineup.timeline.entry_at(beat), lineup.timeline.segment_at(beat), aired, finished,
+        programme, beat, lineup.timeline.entry_at(beat), lineup.timeline.segment_at(beat),
+        tuple(aired), finished,
     ).public()

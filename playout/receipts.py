@@ -1,4 +1,4 @@
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 
 
 @dataclass(frozen=True)
@@ -31,13 +31,18 @@ class ReceiptLedger:
             )
         ''')
 
-    def record_first(self, command):
+    def record_first(self, command, beat=None):
         existing = self.find(command.programme, command.request_id)
         if existing is not None:
             return existing
         sequence = self.last_sequence(command.programme) + 1
+        available = {field.name for field in fields(command)}
+        values = {field.name: getattr(command, field.name)
+                  for field in fields(AirReceipt)
+                  if field.name in available
+                  and field.name not in {'beat', 'sequence', 'receipt_id'}}
         receipt = AirReceipt(
-            **asdict(command), sequence=sequence,
+            **values, beat=command.beat if beat is None else beat, sequence=sequence,
             receipt_id=f'{command.programme}/air/{sequence}',
         )
         self.connection.execute('''
