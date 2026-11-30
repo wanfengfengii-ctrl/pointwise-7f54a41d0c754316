@@ -1,0 +1,28 @@
+{
+  "programme": "R",
+  "lineup": {
+    "first": 1,
+    "last": 20,
+    "entries": [
+      {"beat": 1, "title": "开场"},
+      {"beat": 10, "title": "街坊连线"},
+      {"beat": 15, "title": "社区天气短讯"},
+      {"beat": 20, "title": "交班音乐"}
+    ],
+    "segments": [
+      {"start": 1, "end": 9, "title": "当班开场"},
+      {"start": 10, "end": 20, "title": "社区节目"}
+    ]
+  },
+  "drafts": [
+    {"copy_id": "bridge", "text": "东桥今晚关闭。", "reviewer": "周老师", "prompt_id": "P-A"},
+    {"copy_id": "detour", "text": "请从西桥绕行。", "reviewer": "周老师", "prompt_id": "P-B"}
+  ],
+  "requests": [
+    {"request_id": "A", "prompt_id": "P-A", "beat": 10},
+    {"request_id": "B", "prompt_id": "P-B", "beat": 12},
+    {"request_id": "C", "prompt_id": "P-B", "beat": 15},
+    {"request_id": "X", "prompt_id": "P-B", "beat": 20}
+  ],
+  "report_id": "evening"
+}
